@@ -70,6 +70,14 @@ button {
 .fx-toolbar button[aria-pressed="true"]{background:#075985;border-color:#7dd3fc;box-shadow:0 0 12px #38bdf855}
 .fx-help{color:#cbd5e1;font-size:13px;line-height:1.5;max-width:640px;margin:8px auto}
 .fx-toggle{font-size:13px;color:#cbd5e1}
+
+#ink{position:absolute;inset:0;width:100%;height:100%;border:0;pointer-events:none;border-radius:12px}
+.camera-stage #canvas{border:0;outline:1px solid #334155}
+.ink-tools{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;margin:10px auto;color:#cbd5e1;font-size:14px}
+.ink-tools button{padding:9px 12px;font-size:13px;background:#24354c}
+.ink-tools input[type="color"]{width:36px;height:32px;border:0;background:none}
+.fx-readout{max-width:640px;margin:8px auto;display:flex;justify-content:center;gap:14px;flex-wrap:wrap;font-size:13px;color:#a5e4ff}
+.fx-readout strong{color:#fff}
 </style>
 </head>
 
@@ -92,11 +100,21 @@ button {
 <button type="button" data-effect="ice" aria-pressed="false">❄️ Ice</button>
 <button type="button" data-effect="off" aria-pressed="false">Off</button>
 </div>
-<p class="fx-help">Open your palm to summon an element. Move your hand to guide it; move closer to enlarge it. Close your fist to stop emission.</p>
+
+<p class="fx-help">Point only your index finger to draw. Curl it to lift the pen. Hold your open hand sideways (fingers pointing left or right) to summon the selected element. Hold fire to charge it; move closer for a larger flame, farther for a smaller flame. Make a fist after summoning fire for a power boost.</p>
+<div class="ink-tools">
+<label><input type="checkbox" id="air-draw" checked> Air drawing</label>
+<label>Ink <input type="color" id="ink-color" value="#38e8ff"></label>
+<label>Size <input type="range" id="ink-size" min="2" max="16" value="6"></label>
+<button type="button" id="undo-ink">Undo</button>
+<button type="button" id="clear-ink">Clear drawing</button>
+</div>
+<div class="fx-readout"><span>Mode: <strong id="fx-state">Waiting for hand</strong></span><span>Hand angle: <strong id="hand-angle">--</strong></span><span>Fire power: <strong id="fire-power">0%</strong></span></div>
 <label class="fx-toggle"><input type="checkbox" id="show-landmarks" checked> Show hand landmarks</label>
 <div class="camera-stage">
 <canvas id="canvas" width="640" height="480"></canvas>
 <canvas id="effects" width="640" height="480" aria-hidden="true"></canvas>
+<canvas id="ink" width="640" height="480" aria-hidden="true"></canvas>
 </div>
 
 <div class="stats">
@@ -166,6 +184,90 @@ const clamp = (v, min, max) =>
   Math.max(min, Math.min(max, v));
 
 
+
+/* Geometry is computed in aspect-corrected camera pixels, never from CSS size. */
+function handPose(lm, width, height, category, world) {
+  if (!lm || lm.length < 21) return null;
+  const p = i => ({x: lm[i].x * width, y: lm[i].y * height});
+  const center = ids => ids.reduce((a,i)=>({x:a.x+p(i).x/ids.length,y:a.y+p(i).y/ids.length}),{x:0,y:0});
+  const wrist=p(0), knuckles=center([5,9,13,17]), palm=center([0,5,9,13,17]);
+  // Mirror horizontal axis to match the selfie preview.
+  const dx=wrist.x-knuckles.x, dy=knuckles.y-wrist.y;
+  const angle=(Math.atan2(dy,dx)*180/Math.PI+360)%360;
+  const horizontalError=Math.min(angle,Math.abs(angle-180),360-angle);
+  const span=(a,b)=>Math.hypot(p(a).x-p(b).x,p(a).y-p(b).y);
+  const size=Math.max(span(0,9),span(5,17),span(0,5),span(0,17));
+  // Use world-space joint angles if available; image-space angles are fallback.
+  const pt=i=>world?.length>=21 ? world[i] : {...p(i),z:0};
+  const joint=(a,b,c)=>{
+    const A=pt(a),B=pt(b),C=pt(c);
+    const u=[A.x-B.x,A.y-B.y,(A.z||0)-(B.z||0)],v=[C.x-B.x,C.y-B.y,(C.z||0)-(B.z||0)];
+    const n=Math.hypot(...u)*Math.hypot(...v);
+    return n>1e-9?Math.acos(clamp(u.reduce((t,x,i)=>t+x*v[i],0)/n,-1,1))*180/Math.PI:0;
+  };
+  const extended=[5,9,13,17].map(i=>joint(i,i+1,i+2)>150&&joint(i+1,i+2,i+3)>145);
+  const folded=[5,9,13,17].map(i=>joint(i,i+1,i+2)<135||joint(i+1,i+2,i+3)<130);
+  const name=category?.categoryName, confidence=category?.score||0;
+  const point=(extended[0]&&folded.slice(1).every(Boolean))||(name==="Pointing_Up"&&confidence>=.65&&extended[0]&&extended.slice(1).filter(Boolean).length<=1);
+  const fist=!point&&((name==="Closed_Fist"&&confidence>=.55)||folded.every(Boolean));
+  const open=!point&&!fist&&((name==="Open_Palm"&&confidence>=.55)||extended.every(Boolean));
+  return {x:1-palm.x/width,y:palm.y/height,tipX:1-lm[8].x,tipY:lm[8].y,angle,horizontalError,size,point,fist,open};
+}
+
+/* Persistent ink layer: lift the pen on gesture loss, retain drawings on resize. */
+const ink=(()=>{
+  const layer=$("ink"), c=layer.getContext("2d");
+  const strokes=[];let current=null, filtered=null, frames=0,lastAt=0;
+  const MAX_POINTS=18000;
+  let total=0;
+  function resize(){
+    const scale=Math.min(1,1000/Math.max(canvas.width,canvas.height));
+    const w=Math.max(1,Math.round(canvas.width*scale)),h=Math.max(1,Math.round(canvas.height*scale));
+    if(layer.width!==w||layer.height!==h){layer.width=w;layer.height=h;redraw();}
+  }
+  function segment(a,b,stroke){
+    c.strokeStyle=stroke.color;c.fillStyle=stroke.color;c.lineWidth=stroke.width*Math.min(layer.width,layer.height);
+    c.lineCap="round";c.lineJoin="round";
+    if(a===b){c.beginPath();c.arc(b.x*layer.width,b.y*layer.height,c.lineWidth/2,0,Math.PI*2);c.fill();return;}
+    c.beginPath();c.moveTo(a.x*layer.width,a.y*layer.height);c.lineTo(b.x*layer.width,b.y*layer.height);c.stroke();
+  }
+  function redraw(){
+    c.clearRect(0,0,layer.width,layer.height);
+    for(const stroke of strokes)stroke.points.forEach((p,i)=>segment(stroke.points[Math.max(0,i-1)],p,stroke));
+  }
+  function lift(){current=null;filtered=null;frames=0;lastAt=0;}
+  function update(p,now){
+    resize();
+    if(!$("air-draw").checked||!p?.point){lift();return false;}
+    if(lastAt&&now-lastAt>300)lift();
+    lastAt=now;
+    if(++frames<2)return true;
+    const raw={x:clamp(p.tipX,0,1),y:clamp(p.tipY,0,1)};
+    if(!filtered)filtered=raw;
+    else {
+      const delta=Math.hypot(raw.x-filtered.x,raw.y-filtered.y);
+      const a=clamp(.25+delta*9,.25,.9);
+      filtered={x:filtered.x+(raw.x-filtered.x)*a,y:filtered.y+(raw.y-filtered.y)*a};
+    }
+    if(total>=MAX_POINTS){lift();$("fx-state").textContent="Drawing full — clear or undo";return true;}
+    if(!current){
+      current={color:$("ink-color").value,width:Number($("ink-size").value)/Math.min(layer.width,layer.height),points:[]};
+      strokes.push(current);
+    }
+    const prev=current.points.at(-1);
+    // Never join across abrupt tracking jumps.
+    if(prev&&Math.hypot(filtered.x-prev.x,filtered.y-prev.y)>.18){current=null;return true;}
+    if(!prev||Math.hypot(filtered.x-prev.x,filtered.y-prev.y)>.0015){
+      const next={...filtered};current.points.push(next);total++;segment(prev||next,next,current);
+    }
+    return true;
+  }
+  $("undo-ink").onclick=()=>{lift();const removed=strokes.pop();total-=removed?.points.length||0;redraw();};
+  $("clear-ink").onclick=()=>{lift();strokes.length=0;total=0;redraw();};
+  $("air-draw").onchange=lift;
+  return {update,lift};
+})();
+
 /* Elemental FX: independent from driving controls. */
 const fx = (() => {
   const layer = $("effects"), g = layer.getContext("2d");
@@ -180,6 +282,7 @@ const fx = (() => {
   const rnd = (a,b) => a + Math.random()*(b-a);
   const particles = [], sprites = {};
   let mode="fire", hand=null, anchor=null, seen=0, raf=0, prev=0, budget=0, boltAt=0, bolts=[];
+  let flat=false, fireArmed=false, charge=0, intensity=0, proximity=0.6, lastPoseAt=0;
   function sprite(color) {
     if (sprites[color]) return sprites[color];
     const c=document.createElement("canvas"); c.width=c.height=48;
@@ -197,11 +300,11 @@ const fx = (() => {
     }
   }
   function spawn(x,y,size) {
-    if(particles.length >= (reduced?70:180))return;
+    if(particles.length >= (reduced?100:460))return;
     const a=rnd(0,Math.PI*2), spread=rnd(0,size*.45), k=size/55;
     let vx=Math.cos(a)*rnd(18,90)*k, vy=Math.sin(a)*rnd(20,85)*k;
     let gravity=0,life=rnd(.35,.8),r=rnd(4,13)*k;
-    if(mode==="fire"){vy=-rnd(70,180)*k;gravity=-30*k;}
+    if(mode==="fire"){vx*=.6;vy=-rnd(105,255)*k;gravity=-80*k;life=rnd(.48,1.15);r=rnd(8,21)*k; if(Math.random()<.13){r*=.24;vy*=1.45;life*=1.15;}}
     if(mode==="water"){vy=-rnd(30,100)*k;vx*=1.6;gravity=220*k;life=rnd(.5,1);}
     if(mode==="lightning"){vx*=2;vy*=2;r*=.65;life*=.55;}
     if(mode==="magic"){vx*=1.4;vy*=1.4;life*=1.4;}
@@ -214,19 +317,36 @@ const fx = (() => {
     const dt=Math.min(.05,Math.max(.001,(now-(prev||now-16))/1000));prev=now;
     g.clearRect(0,0,layer.width,layer.height);
     const fresh=hand&&now-seen<350;
-    const active=fresh&&hand.open&&mode!=="off";
+    const active=fresh&&hand.active&&mode!=="off";
+    if(mode==="fire"){
+      const target=active?clamp(hand.proximity*(0.65+charge*0.95)*(hand.fist?1.4:1),0.12,3.6):0;
+      if(active)charge=Math.min(1,charge+dt/(hand.fist?1.2:3.5));else charge=Math.max(0,charge-dt*2.5);
+      intensity+=(target-intensity)*(1-Math.exp(-dt*(target<intensity?10:5)));
+      $("fire-power").textContent=Math.round(clamp(intensity/3.6,0,1)*100)+"%";
+    } else {charge=0;intensity=0;$("fire-power").textContent="0%";}
     if(fresh){
       if(!anchor)anchor={x:hand.x,y:hand.y,size:hand.size};
       const weight=1-Math.exp(-dt*26);
       for(const key of ["x","y","size"])anchor[key]+=(hand[key]-anchor[key])*weight;
     }else anchor=null;
     if(active&&anchor){
-      const {x,y,size}=anchor;
-      budget+=dt*(reduced?24:mode==="fire"?105:78);
-      const count=Math.min(8,Math.floor(budget));budget-=count;
+      const {x,y}=anchor;
+      const size=mode==="fire"?clamp(Math.min(layer.width,layer.height)*.14*intensity,12,Math.min(layer.width,layer.height)*.52):anchor.size;
+      budget+=dt*(reduced?40:mode==="fire"?100+intensity*95:78);
+      const count=Math.min(20,Math.floor(budget));budget-=count;
       for(let i=0;i<count;i++)spawn(x,y,size);
       g.save();g.globalCompositeOperation="lighter";g.globalAlpha=.42;
-      g.drawImage(sprite(colors[mode][1]),x-size,y-size,size*2,size*2);g.restore();
+      g.drawImage(sprite(colors[mode][1]),x-size,y-size,size*2,size*2);
+      if(mode==="fire"){
+        // Tall, layered flame core remains attached to the palm while sparks rise.
+        for(let j=0;j<4;j++){
+          const h=size*(1.55+j*.48),w=size*(1.2-j*.17);
+          const sway=Math.sin(now*.006+j*1.7)*size*.13;
+          g.globalAlpha=.17+intensity*.035;
+          g.drawImage(sprite(colors.fire[j===3?0:2-j]),x-w/2+sway,y-h*.86,w,h);
+        }
+      }
+      g.restore();
       if(mode==="lightning"){
         if(now-boltAt>(reduced?450:140)||!bolts.length){
           boltAt=now;
@@ -263,27 +383,40 @@ const fx = (() => {
       }
     }
     g.restore();
-    if(active||particles.length)raf=requestAnimationFrame(render);else prev=0;
+    if(active||particles.length||intensity>.015)raf=requestAnimationFrame(render);else{prev=0;intensity=0;$("fire-power").textContent="0%";}
   }
-  function update(landmarks,category) {
+  function update(landmarks,category,world) {
     resize();
-    if(!landmarks){hand=null;anchor=null;return;}
-    const ids=[0,5,9,13,17],x=1-ids.reduce((s,i)=>s+landmarks[i].x,0)/ids.length;
-    const y=ids.reduce((s,i)=>s+landmarks[i].y,0)/ids.length;
-    const a=landmarks[5],b=landmarks[17],c=landmarks[0],d=landmarks[9];
-    const w=Math.hypot((a.x-b.x)*layer.width,(a.y-b.y)*layer.height);
-    const h=Math.hypot((c.x-d.x)*layer.width,(c.y-d.y)*layer.height);
-    hand={x:x*layer.width,y:y*layer.height,size:clamp((w+h)*.5,18,Math.min(layer.width,layer.height)*.32),
-      open:category?.categoryName==="Open_Palm"&&category.score>=.55};
-    seen=performance.now();
-    if(mode!=="off"&&(hand.open||particles.length)&&!raf)raf=requestAnimationFrame(render);
+    const now=performance.now();
+    const pose=handPose(landmarks,layer.width,layer.height,category,world);
+    const drawing=ink.update(pose,now);
+    if(!pose){
+      hand=null;anchor=null;flat=false;fireArmed=false;lastPoseAt=0;
+      $("fx-state").textContent="Waiting for hand";$("hand-angle").textContent="--";return;
+    }
+    if(lastPoseAt&&now-lastPoseAt>350){flat=false;fireArmed=false;charge=0;proximity=0.6;}
+    const dt=lastPoseAt?clamp((now-lastPoseAt)/1000,.01,.15):.04;
+    lastPoseAt=now;
+    // Hysteresis: enter horizontal at 25 degrees, leave at 35 degrees.
+    flat=pose.horizontalError<=(flat?35:25);
+    if(drawing||(!pose.open&&!pose.fist)||mode!=="fire")fireArmed=false;
+    if(!drawing&&mode==="fire"&&pose.open&&flat)fireArmed=true;
+    if(pose.open&&!flat)fireArmed=false;
+    const active=!drawing&&((pose.open&&flat)||(mode==="fire"&&pose.fist&&fireArmed));
+    const scale=pose.size/Math.min(layer.width,layer.height);
+    const targetProximity=clamp(scale/.18,.16,2.1);
+    proximity+=(targetProximity-proximity)*(1-Math.exp(-dt*12));
+    hand={x:pose.x*layer.width,y:pose.y*layer.height,size:clamp(pose.size*.8,12,Math.min(layer.width,layer.height)*.4),active,fist:pose.fist,proximity};
+    seen=now;
+    $("hand-angle").textContent=Math.round(pose.angle)%360+"°";
+    $("fx-state").textContent=drawing?"Drawing":active&&mode!=="off"?(pose.fist?"Fire boost":mode+" active"):mode==="off"?"Effects off":pose.open?"Turn palm sideways":"Open palm or point";
+    if(mode!=="off"&&(active||particles.length)&&!raf)raf=requestAnimationFrame(render);
   }
-  function clear(){hand=null;anchor=null;particles.length=0;bolts=[];budget=0;prev=0;if(raf)cancelAnimationFrame(raf);raf=0;g.clearRect(0,0,layer.width,layer.height);}
+  function clear(){hand=null;anchor=null;particles.length=0;bolts=[];budget=0;prev=0;flat=false;fireArmed=false;charge=0;intensity=0;proximity=.6;lastPoseAt=0;ink.lift();if(raf)cancelAnimationFrame(raf);raf=0;g.clearRect(0,0,layer.width,layer.height);$("fire-power").textContent="0%";}
   document.querySelectorAll("[data-effect]").forEach(button=>button.addEventListener("click",()=>{
     mode=button.dataset.effect;
     document.querySelectorAll("[data-effect]").forEach(b=>b.setAttribute("aria-pressed",String(b===button)));
-    particles.length=0;bolts=[];budget=0;g.clearRect(0,0,layer.width,layer.height);
-    if(mode!=="off"&&hand?.open&&!raf)raf=requestAnimationFrame(render);
+    particles.length=0;bolts=[];budget=0;charge=0;intensity=0;fireArmed=false;hand=null;anchor=null;g.clearRect(0,0,layer.width,layer.height);$("fire-power").textContent="0%";
   }));
   return {update,clear};
 })();
@@ -381,6 +514,7 @@ function track(now) {
       video.currentTime === lastVideoTime) {
 
     if (now - lastInference > 300) {
+      ink.lift();
       brake();
       handX = null;
       palmSize = null;
@@ -445,7 +579,7 @@ function track(now) {
     }
 
     ctx.restore();
-    fx.update(landmarks, result.gestures[0]?.[0]);
+    fx.update(landmarks, result.gestures[0]?.[0], result.worldLandmarks?.[0]);
 
     if (!landmarks) {
 
