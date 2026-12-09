@@ -101,7 +101,7 @@ button {
 <button type="button" data-effect="off" aria-pressed="false">Off</button>
 </div>
 
-<p class="fx-help">Point only your index finger to draw. Curl it to lift the pen. Hold your open hand sideways (fingers pointing left or right) to summon the selected element. Hold fire to charge it; move closer for a larger flame, farther for a smaller flame. Make a fist after summoning fire for a power boost.</p>
+<p class="fx-help">Choose an element to activate it immediately whenever your hand is visible. Any hand angle or gesture works. Move closer to enlarge the effect, farther to shrink it. Fire grows over time and a fist boosts its power. Point only your index finger to draw at the same time. Select Off to disable elemental effects.</p>
 <div class="ink-tools">
 <label><input type="checkbox" id="air-draw" checked> Air drawing</label>
 <label>Ink <input type="color" id="ink-color" value="#38e8ff"></label>
@@ -282,7 +282,7 @@ const fx = (() => {
   const rnd = (a,b) => a + Math.random()*(b-a);
   const particles = [], sprites = {};
   let mode="fire", hand=null, anchor=null, seen=0, raf=0, prev=0, budget=0, boltAt=0, bolts=[];
-  let flat=false, fireArmed=false, charge=0, intensity=0, proximity=0.6, lastPoseAt=0;
+  let charge=0, intensity=0, proximity=0.6, lastPoseAt=0;
   function sprite(color) {
     if (sprites[color]) return sprites[color];
     const c=document.createElement("canvas"); c.width=c.height=48;
@@ -317,7 +317,7 @@ const fx = (() => {
     const dt=Math.min(.05,Math.max(.001,(now-(prev||now-16))/1000));prev=now;
     g.clearRect(0,0,layer.width,layer.height);
     const fresh=hand&&now-seen<350;
-    const active=fresh&&hand.active&&mode!=="off";
+    const active=fresh&&mode!=="off";
     if(mode==="fire"){
       const target=active?clamp(hand.proximity*(0.65+charge*0.95)*(hand.fist?1.4:1),0.12,3.6):0;
       if(active)charge=Math.min(1,charge+dt/(hand.fist?1.2:3.5));else charge=Math.max(0,charge-dt*2.5);
@@ -391,32 +391,29 @@ const fx = (() => {
     const pose=handPose(landmarks,layer.width,layer.height,category,world);
     const drawing=ink.update(pose,now);
     if(!pose){
-      hand=null;anchor=null;flat=false;fireArmed=false;lastPoseAt=0;
+      hand=null;anchor=null;lastPoseAt=0;
       $("fx-state").textContent="Waiting for hand";$("hand-angle").textContent="--";return;
     }
-    if(lastPoseAt&&now-lastPoseAt>350){flat=false;fireArmed=false;charge=0;proximity=0.6;}
+    if(lastPoseAt&&now-lastPoseAt>350){charge=0;proximity=0.6;}
     const dt=lastPoseAt?clamp((now-lastPoseAt)/1000,.01,.15):.04;
     lastPoseAt=now;
-    // Hysteresis: enter horizontal at 25 degrees, leave at 35 degrees.
-    flat=pose.horizontalError<=(flat?35:25);
-    if(drawing||(!pose.open&&!pose.fist)||mode!=="fire")fireArmed=false;
-    if(!drawing&&mode==="fire"&&pose.open&&flat)fireArmed=true;
-    if(pose.open&&!flat)fireArmed=false;
-    const active=!drawing&&((pose.open&&flat)||(mode==="fire"&&pose.fist&&fireArmed));
+    const active=mode!=="off"; // The selected effect follows every detected hand, independent of gesture.
     const scale=pose.size/Math.min(layer.width,layer.height);
     const targetProximity=clamp(scale/.18,.16,2.1);
     proximity+=(targetProximity-proximity)*(1-Math.exp(-dt*12));
     hand={x:pose.x*layer.width,y:pose.y*layer.height,size:clamp(pose.size*.8,12,Math.min(layer.width,layer.height)*.4),active,fist:pose.fist,proximity};
     seen=now;
     $("hand-angle").textContent=Math.round(pose.angle)%360+"°";
-    $("fx-state").textContent=drawing?"Drawing":active&&mode!=="off"?(pose.fist?"Fire boost":mode+" active"):mode==="off"?"Effects off":pose.open?"Turn palm sideways":"Open palm or point";
+    $("fx-state").textContent=(active?(mode==="fire"&&pose.fist?"Fire boost":mode+" active"):"Effects off")+(drawing?" + drawing":"");
     if(mode!=="off"&&(active||particles.length)&&!raf)raf=requestAnimationFrame(render);
   }
-  function clear(){hand=null;anchor=null;particles.length=0;bolts=[];budget=0;prev=0;flat=false;fireArmed=false;charge=0;intensity=0;proximity=.6;lastPoseAt=0;ink.lift();if(raf)cancelAnimationFrame(raf);raf=0;g.clearRect(0,0,layer.width,layer.height);$("fire-power").textContent="0%";}
+  function clear(){hand=null;anchor=null;particles.length=0;bolts=[];budget=0;prev=0;charge=0;intensity=0;proximity=.6;lastPoseAt=0;ink.lift();if(raf)cancelAnimationFrame(raf);raf=0;g.clearRect(0,0,layer.width,layer.height);$("fire-power").textContent="0%";}
   document.querySelectorAll("[data-effect]").forEach(button=>button.addEventListener("click",()=>{
     mode=button.dataset.effect;
     document.querySelectorAll("[data-effect]").forEach(b=>b.setAttribute("aria-pressed",String(b===button)));
-    particles.length=0;bolts=[];budget=0;charge=0;intensity=0;fireArmed=false;hand=null;anchor=null;g.clearRect(0,0,layer.width,layer.height);$("fire-power").textContent="0%";
+    particles.length=0;bolts=[];budget=0;charge=0;intensity=0;anchor=null;g.clearRect(0,0,layer.width,layer.height);$("fire-power").textContent="0%";
+    $("fx-state").textContent=mode==="off"?"Effects off":hand&&performance.now()-seen<350?mode+" active":"Waiting for hand";
+    if(mode!=="off"&&hand&&performance.now()-seen<350&&!raf)raf=requestAnimationFrame(render);
   }));
   return {update,clear};
 })();
