@@ -4,7 +4,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Nexus Hand Tracking</title>
+<title>Nexus Elemental Tracking Lab</title>
 
 <style>
 body {
@@ -61,12 +61,21 @@ button {
 #status {
   color: #facc15;
 }
+
+.camera-stage{position:relative;width:100%;max-width:640px;margin:14px auto}
+.camera-stage #canvas{display:block;box-sizing:border-box;width:100%}
+#effects{position:absolute;inset:0;width:100%;height:100%;border:0;pointer-events:none}
+.fx-toolbar{display:flex;flex-wrap:wrap;justify-content:center;gap:7px;max-width:640px;margin:12px auto}
+.fx-toolbar button{background:#18253a;border:1px solid #475569;font-size:14px;padding:10px 12px;margin:0}
+.fx-toolbar button[aria-pressed="true"]{background:#075985;border-color:#7dd3fc;box-shadow:0 0 12px #38bdf855}
+.fx-help{color:#cbd5e1;font-size:13px;line-height:1.5;max-width:640px;margin:8px auto}
+.fx-toggle{font-size:13px;color:#cbd5e1}
 </style>
 </head>
 
 <body>
 
-<h2>NEXUS TRACKING LAB</h2>
+<h2>NEXUS ELEMENTAL LAB</h2>
 
 <p id="status">Tap Start Camera</p>
 
@@ -74,7 +83,21 @@ button {
 <button id="calibrate">Calibrate Centre</button>
 
 <video id="video" autoplay muted playsinline></video>
+
+<div class="fx-toolbar" role="group" aria-label="Element selection">
+<button type="button" data-effect="fire" aria-pressed="true">🔥 Fire</button>
+<button type="button" data-effect="water" aria-pressed="false">💧 Water</button>
+<button type="button" data-effect="lightning" aria-pressed="false">⚡ Lightning</button>
+<button type="button" data-effect="magic" aria-pressed="false">✨ Magic</button>
+<button type="button" data-effect="ice" aria-pressed="false">❄️ Ice</button>
+<button type="button" data-effect="off" aria-pressed="false">Off</button>
+</div>
+<p class="fx-help">Open your palm to summon an element. Move your hand to guide it; move closer to enlarge it. Close your fist to stop emission.</p>
+<label class="fx-toggle"><input type="checkbox" id="show-landmarks" checked> Show hand landmarks</label>
+<div class="camera-stage">
 <canvas id="canvas" width="640" height="480"></canvas>
+<canvas id="effects" width="640" height="480" aria-hidden="true"></canvas>
+</div>
 
 <div class="stats">
   <div class="card">
@@ -141,6 +164,129 @@ let running = false;
 
 const clamp = (v, min, max) =>
   Math.max(min, Math.min(max, v));
+
+
+/* Elemental FX: independent from driving controls. */
+const fx = (() => {
+  const layer = $("effects"), g = layer.getContext("2d");
+  const colors = {
+    fire:["#fff5a6","#ffb02e","#ff642e","#e83239"],
+    water:["#e0faff","#62dcff","#27a8ff","#4264e8"],
+    lightning:["#ffffff","#a4dfff","#727cff","#b197ff"],
+    magic:["#ffffff","#f0aaff","#a78bfa","#ffdc83"],
+    ice:["#ffffff","#c9f3ff","#74d3ef","#98b9ff"]
+  };
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const rnd = (a,b) => a + Math.random()*(b-a);
+  const particles = [], sprites = {};
+  let mode="fire", hand=null, anchor=null, seen=0, raf=0, prev=0, budget=0, boltAt=0, bolts=[];
+  function sprite(color) {
+    if (sprites[color]) return sprites[color];
+    const c=document.createElement("canvas"); c.width=c.height=48;
+    const p=c.getContext("2d"), grad=p.createRadialGradient(24,24,0,24,24,24);
+    grad.addColorStop(0,"#ffffff"); grad.addColorStop(.22,color);
+    grad.addColorStop(.55,color+"88"); grad.addColorStop(1,color+"00");
+    p.fillStyle=grad; p.fillRect(0,0,48,48);
+    return sprites[color]=c;
+  }
+  function resize() {
+    const scale=Math.min(1,800/Math.max(canvas.width,canvas.height));
+    const w=Math.max(1,Math.round(canvas.width*scale)),h=Math.max(1,Math.round(canvas.height*scale));
+    if(layer.width!==w||layer.height!==h){
+      layer.width=w;layer.height=h;particles.length=0;anchor=null;bolts=[];
+    }
+  }
+  function spawn(x,y,size) {
+    if(particles.length >= (reduced?70:180))return;
+    const a=rnd(0,Math.PI*2), spread=rnd(0,size*.45), k=size/55;
+    let vx=Math.cos(a)*rnd(18,90)*k, vy=Math.sin(a)*rnd(20,85)*k;
+    let gravity=0,life=rnd(.35,.8),r=rnd(4,13)*k;
+    if(mode==="fire"){vy=-rnd(70,180)*k;gravity=-30*k;}
+    if(mode==="water"){vy=-rnd(30,100)*k;vx*=1.6;gravity=220*k;life=rnd(.5,1);}
+    if(mode==="lightning"){vx*=2;vy*=2;r*=.65;life*=.55;}
+    if(mode==="magic"){vx*=1.4;vy*=1.4;life*=1.4;}
+    if(mode==="ice"){vy=rnd(12,55)*k;gravity=18*k;life*=1.5;}
+    particles.push({x:x+Math.cos(a)*spread,y:y+Math.sin(a)*spread,vx,vy,gravity,
+      life,maxLife:life,r,color:colors[mode][Math.floor(rnd(0,4))],kind:mode,spin:rnd(0,Math.PI*2)});
+  }
+  function render(now) {
+    raf=0;
+    const dt=Math.min(.05,Math.max(.001,(now-(prev||now-16))/1000));prev=now;
+    g.clearRect(0,0,layer.width,layer.height);
+    const fresh=hand&&now-seen<350;
+    const active=fresh&&hand.open&&mode!=="off";
+    if(fresh){
+      if(!anchor)anchor={x:hand.x,y:hand.y,size:hand.size};
+      const weight=1-Math.exp(-dt*26);
+      for(const key of ["x","y","size"])anchor[key]+=(hand[key]-anchor[key])*weight;
+    }else anchor=null;
+    if(active&&anchor){
+      const {x,y,size}=anchor;
+      budget+=dt*(reduced?24:mode==="fire"?105:78);
+      const count=Math.min(8,Math.floor(budget));budget-=count;
+      for(let i=0;i<count;i++)spawn(x,y,size);
+      g.save();g.globalCompositeOperation="lighter";g.globalAlpha=.42;
+      g.drawImage(sprite(colors[mode][1]),x-size,y-size,size*2,size*2);g.restore();
+      if(mode==="lightning"){
+        if(now-boltAt>(reduced?450:140)||!bolts.length){
+          boltAt=now;
+          bolts=Array.from({length:reduced?2:4},()=>{
+            const a=rnd(0,Math.PI*2),len=size*rnd(.8,1.9), pts=[[0,0]];
+            for(let i=1;i<=6;i++){const d=len*i/6,j=i===6?0:rnd(-size*.22,size*.22);pts.push([Math.cos(a)*d-Math.sin(a)*j,Math.sin(a)*d+Math.cos(a)*j]);}
+            return pts;
+          });
+        }
+        g.save();g.translate(x,y);g.lineCap="round";g.lineJoin="round";
+        for(const pts of bolts){g.beginPath();pts.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));
+          g.strokeStyle="#668cff88";g.lineWidth=5;g.stroke();g.strokeStyle="#d9edff";g.lineWidth=1.5;g.stroke();}
+        g.restore();
+      }
+    }else{budget=0;bolts=[];}
+    g.save();
+    for(let i=particles.length-1;i>=0;i--){
+      const p=particles[i];p.life-=dt;
+      if(p.life<=0){particles.splice(i,1);continue;}
+      p.vy+=p.gravity*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;
+      const fade=p.life/p.maxLife,r=p.r*(.6+fade*.7);
+      g.globalAlpha=Math.min(1,fade*1.5);
+      g.globalCompositeOperation=p.kind==="water"||p.kind==="ice"?"source-over":"lighter";
+      if(p.kind==="water"){
+        g.fillStyle=p.color;g.beginPath();g.ellipse(p.x,p.y,r*.55,r*.95,-p.vx*.002,0,Math.PI*2);g.fill();
+        g.fillStyle="#e9fdff";g.beginPath();g.arc(p.x-r*.15,p.y-r*.3,Math.max(.7,r*.2),0,Math.PI*2);g.fill();
+      }else if(p.kind==="ice"){
+        g.save();g.translate(p.x,p.y);g.rotate(p.spin+now*.001);g.strokeStyle=p.color;g.lineWidth=1.5;g.beginPath();
+        for(let k=0;k<3;k++){const a=k*Math.PI/3;g.moveTo(-Math.cos(a)*r,-Math.sin(a)*r);g.lineTo(Math.cos(a)*r,Math.sin(a)*r);}
+        g.stroke();g.restore();
+      }else{
+        g.drawImage(sprite(p.color),p.x-r*1.7,p.y-r*1.7,r*3.4,r*3.4);
+        if(p.kind==="magic"&&i%4===0){g.strokeStyle=p.color;g.lineWidth=1;g.beginPath();g.moveTo(p.x-r,p.y);g.lineTo(p.x+r,p.y);g.moveTo(p.x,p.y-r);g.lineTo(p.x,p.y+r);g.stroke();}
+      }
+    }
+    g.restore();
+    if(active||particles.length)raf=requestAnimationFrame(render);else prev=0;
+  }
+  function update(landmarks,category) {
+    resize();
+    if(!landmarks){hand=null;anchor=null;return;}
+    const ids=[0,5,9,13,17],x=1-ids.reduce((s,i)=>s+landmarks[i].x,0)/ids.length;
+    const y=ids.reduce((s,i)=>s+landmarks[i].y,0)/ids.length;
+    const a=landmarks[5],b=landmarks[17],c=landmarks[0],d=landmarks[9];
+    const w=Math.hypot((a.x-b.x)*layer.width,(a.y-b.y)*layer.height);
+    const h=Math.hypot((c.x-d.x)*layer.width,(c.y-d.y)*layer.height);
+    hand={x:x*layer.width,y:y*layer.height,size:clamp((w+h)*.5,18,Math.min(layer.width,layer.height)*.32),
+      open:category?.categoryName==="Open_Palm"&&category.score>=.55};
+    seen=performance.now();
+    if(mode!=="off"&&(hand.open||particles.length)&&!raf)raf=requestAnimationFrame(render);
+  }
+  function clear(){hand=null;anchor=null;particles.length=0;bolts=[];budget=0;prev=0;if(raf)cancelAnimationFrame(raf);raf=0;g.clearRect(0,0,layer.width,layer.height);}
+  document.querySelectorAll("[data-effect]").forEach(button=>button.addEventListener("click",()=>{
+    mode=button.dataset.effect;
+    document.querySelectorAll("[data-effect]").forEach(b=>b.setAttribute("aria-pressed",String(b===button)));
+    particles.length=0;bolts=[];budget=0;g.clearRect(0,0,layer.width,layer.height);
+    if(mode!=="off"&&hand?.open&&!raf)raf=requestAnimationFrame(render);
+  }));
+  return {update,clear};
+})();
 
 function distance(a, b) {
   return Math.hypot(
@@ -282,7 +428,7 @@ function track(now) {
 
     const landmarks = result.landmarks[0];
 
-    if (landmarks) {
+    if (landmarks && $("show-landmarks").checked) {
 
       const drawing = new DrawingUtils(ctx);
 
@@ -299,6 +445,7 @@ function track(now) {
     }
 
     ctx.restore();
+    fx.update(landmarks, result.gestures[0]?.[0]);
 
     if (!landmarks) {
 
@@ -383,6 +530,7 @@ function track(now) {
 
   } catch (error) {
     running = false;
+    fx.clear();
     brake();
     stream?.getTracks().forEach(t => t.stop());
     $("status").textContent = error.message;
@@ -408,6 +556,7 @@ $("calibrate").onclick = () => {
 
 window.addEventListener("pagehide", () => {
   running = false;
+  fx.clear();
   brake();
   stream?.getTracks().forEach(t => t.stop());
 });
