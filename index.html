@@ -88,7 +88,7 @@ button {
 
 <body>
 
-<h2>NEXUS ELEMENTAL LAB</h2><p class="fx-help">Version 5.0 · Iron mask & cosmic effects</p>
+<h2>NEXUS ELEMENTAL LAB</h2><p class="fx-help">Version 5.1 · depth-fitted metallic helmet</p>
 
 <p id="status">Tap Start Camera</p>
 
@@ -521,27 +521,35 @@ const fx=(()=>{
 })();
 
 
-/* Face-only overlay. Mirrored face geometry, independent lifecycle and CPU throttle. */
+/* Depth-fitted helmet: a 3D landmark surface projected onto the selfie canvas.
+   MediaPipe z is relative depth, not a calibrated real-world distance. */
+const MASK_OVAL=[10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109];
+const mAdd=(a,b)=>({x:a.x+b.x,y:a.y+b.y,z:a.z+b.z});
+const mSub=(a,b)=>({x:a.x-b.x,y:a.y-b.y,z:a.z-b.z});
+const mMul=(a,n)=>({x:a.x*n,y:a.y*n,z:a.z*n});
+const mMix=(a,b,n)=>mAdd(mMul(a,1-n),mMul(b,n));
+const mDot=(a,b)=>a.x*b.x+a.y*b.y+a.z*b.z;
+const mCross=(a,b)=>({x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x});
+const mUnit=a=>mMul(a,1/(Math.hypot(a.x,a.y,a.z)||1));
 function maskGeometry(lm,width,height){
-  if(!lm||lm.length<455||!width||!height)return null;
-  const p=i=>({x:(1-lm[i].x)*width,y:lm[i].y*height});
-  const mid=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
-  const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
-  const eyes=[mid(p(33),p(133)),mid(p(362),p(263))].sort((a,b)=>a.x-b.x);
-  const [left,right]=eyes, forehead=p(10),chin=p(152), nose=p(1);
-  const eyeSpan=dist(left,right);if(eyeSpan<7)return null;
-  const angle=Math.atan2(right.y-left.y,right.x-left.x);
-  const ux=Math.cos(angle),uy=Math.sin(angle),vx=-uy,vy=ux;
-  const origin=mid(forehead,chin);
-  const project=a=>({x:(a.x-origin.x)*ux+(a.y-origin.y)*uy,y:(a.x-origin.x)*vx+(a.y-origin.y)*vy});
-  const top=project(forehead),bottom=project(chin);
-  const cheekA=project(p(234)),cheekB=project(p(454));
-  const h=(bottom.y-top.y)*1.16;
-  const w=Math.max(Math.abs(cheekA.x-cheekB.x)*1.16,eyeSpan*1.75);
-  if(![origin.x,origin.y,angle,w,h].every(Number.isFinite)||h<15||w<15)return null;
-  const e=project(mid(left,right)),n=project(nose);
-  return {x:origin.x,y:origin.y,angle,w,h,eyeY:e.y/h,eyeX:clamp(e.x/w,-.12,.12),
-    eyeHalf:clamp(eyeSpan/(2*w),.15,.32),yaw:clamp((n.x-e.x)/w,-.16,.16)};
+  if(!lm||lm.length<468||!width||!height)return null;
+  const pts=lm.slice(0,468).map(p=>({x:(1-p.x)*width,y:p.y*height,z:(p.z||0)*width}));
+  if(!pts.every(p=>[p.x,p.y,p.z].every(Number.isFinite)))return null;
+  const mid=(a,b)=>mMix(a,b,.5);
+  const eyes=[mid(pts[33],pts[133]),mid(pts[263],pts[362])].sort((a,b)=>a.x-b.x);
+  const across=mSub(eyes[1],eyes[0]),down=mSub(pts[152],pts[10]);
+  const faceWidth=Math.hypot(pts[234].x-pts[454].x,pts[234].y-pts[454].y);
+  const faceHeight=Math.hypot(down.x,down.y);
+  if(faceWidth<15||faceHeight<20||Math.hypot(across.x,across.y)<5)return null;
+  let normal=mUnit(mCross(across,down));if(normal.z>0)normal=mMul(normal,-1);
+  if(Math.abs(normal.z)<.08)normal=mUnit({x:normal.x,y:normal.y,z:-.08});
+  return {pts,normal,scale:Math.max(faceWidth,faceHeight*.7),center:mid(pts[10],pts[152])};
+}
+function smoothMaskPose(prev,raw){
+  if(!prev)return raw;
+  const motion=Math.hypot(raw.center.x-prev.center.x,raw.center.y-prev.center.y)/raw.scale;
+  const alpha=clamp(.63+motion*2.7,.63,.95);
+  return {...raw,pts:raw.pts.map((p,i)=>mMix(prev.pts[i],p,alpha)),normal:mUnit(mMix(prev.normal,raw.normal,alpha)),center:mMix(prev.center,raw.center,alpha)};
 }
 const ironMask=(()=>{
   const layer=$("facefx"),c=layer.getContext("2d"),button=$("iron-mask"),status=$("mask-status");
@@ -565,46 +573,101 @@ const ironMask=(()=>{
     })();
     await loading;
   }
-  function poly(points,fill,stroke,width=.008){
-    c.beginPath();points.forEach((p,i)=>i?c.lineTo(p[0],p[1]):c.moveTo(p[0],p[1]));c.closePath();
-    if(fill){c.fillStyle=fill;c.fill();}
-    if(stroke){c.strokeStyle=stroke;c.lineWidth=width;c.stroke();}
-  }
-  function gradient(x0,y0,x1,y1,stops){const g=c.createLinearGradient(x0,y0,x1,y1);stops.forEach(([t,color])=>g.addColorStop(t,color));return g;}
   function draw(p){
     sync();c.clearRect(0,0,layer.width,layer.height);if(!p||!enabled)return;
+    const {pts,normal,scale,center}=p;
+    const lift=(v,d=.025)=>mAdd(v,mMul(normal,scale*d));
+    const P=(i,d=.025)=>lift(pts[i],d);
+    const mix=mMix;
+    const face=pts[1],mid=(a,b)=>mix(a,b,.5);
+    // Expand the real face silhouette slightly so the armour covers the skin.
+    const edge=i=>lift(mAdd(center,mMul(mSub(pts[i],center),1.075)),.012);
+    const inset=(i,t=.22,d=.035)=>lift(mix(pts[i],center,t),d);
+    const rgb=(base,f)=>"rgb("+base.map(v=>Math.round(clamp(v*f,0,255))).join(",")+")";
+    const red=[168,29,40],gold=[224,168,65],darkRed=[100,15,25],darkGold=[130,82,30];
+    const light=mUnit({x:-.42,y:-.65,z:-.82});
+    function path(v){c.beginPath();v.forEach((a,i)=>i?c.lineTo(a.x,a.y):c.moveTo(a.x,a.y));c.closePath();}
+    function flat(v,fill,stroke,width=1){
+      path(v);c.fillStyle=fill;c.fill();if(stroke){c.strokeStyle=stroke;c.lineWidth=width;c.stroke();}
+    }
+    function metal(v,base,accent=0){
+      let n=mUnit(mCross(mSub(v[1],v[0]),mSub(v[v.length-1],v[0])));
+      if(n.z>0)n=mMul(n,-1);
+      const diffuse=Math.max(0,mDot(n,light));
+      const spec=Math.pow(Math.max(0,mDot(n,mUnit({x:-.2,y:-.33,z:-1}))),11);
+      const f=.48+.55*diffuse+.32*spec+accent;
+      const box=v.reduce((a,b)=>({x0:Math.min(a.x0,b.x),y0:Math.min(a.y0,b.y),x1:Math.max(a.x1,b.x),y1:Math.max(a.y1,b.y)}),{x0:Infinity,y0:Infinity,x1:-Infinity,y1:-Infinity});
+      const grad=c.createLinearGradient(box.x0,box.y0,box.x1+.01,box.y1+.01);
+      grad.addColorStop(0,rgb(base,f*1.17));grad.addColorStop(.32,rgb(base,f*1.02));
+      grad.addColorStop(.51,rgb(base,f*.86));grad.addColorStop(.68,rgb(base,f*1.09));grad.addColorStop(1,rgb(base,f*.61));
+      flat(v,grad,rgb(base,.36),Math.max(.6,scale*.004));
+    }
+    function line(v,color,w){c.beginPath();v.forEach((a,i)=>i?c.lineTo(a.x,a.y):c.moveTo(a.x,a.y));c.strokeStyle=color;c.lineWidth=Math.max(.6,scale*w);c.stroke();}
     c.save();
     try{
-      c.translate(p.x,p.y);c.rotate(p.angle);c.scale(p.w,p.h);c.lineJoin="round";
-      const red=gradient(-.55,-.55,.5,.5,[[0,"#f15b4a"],[.22,"#b82328"],[.57,"#6e111b"],[.82,"#ae2630"],[1,"#400b14"]]);
-      const gold=gradient(-.38,-.55,.38,.5,[[0,"#fef0a8"],[.2,"#d99a38"],[.43,"#f8d978"],[.7,"#a4651d"],[1,"#e4b958"]]);
-      const dark="#290e16", edge="#532919", highlight="#ffe4a0";
-      // Full angular helmet shell, cheek armour and jaw.
-      poly([[-.30,-.54],[-.48,-.39],[-.53,-.12],[-.49,.19],[-.37,.39],[-.23,.53],[.23,.53],[.37,.39],[.49,.19],[.53,-.12],[.48,-.39],[.30,-.54]],red,dark,.014);
-      poly([[-.48,-.31],[-.38,-.36],[-.31,.15],[-.23,.43],[-.36,.35],[-.46,.13]],"#74131c","#3f0b12");
-      poly([[.48,-.31],[.38,-.36],[.31,.15],[.23,.43],[.36,.35],[.46,.13]],"#8b1922","#3f0b12");
-      poly([[-.25,-.47],[-.10,-.49],[0,-.42],[.10,-.49],[.25,-.47],[.37,-.29],[.34,-.04],[.27,.10],[.33,.24],[.22,.43],[.12,.49],[-.12,.49],[-.22,.43],[-.33,.24],[-.27,.10],[-.34,-.04],[-.37,-.29]],gold,edge,.012);
-      // Nose bridge and angular cheek bevels.
-      const nx=p.yaw;
-      poly([[nx-.055,-.15],[nx+.055,-.15],[nx+.085,.08],[nx,.13],[nx-.085,.08]],"#b57b2b","#855421",.005);
-      poly([[-.32,.04],[-.21,.14],[-.12,.24],[-.19,.36],[-.30,.22]],"#cb8f32","#936125",.006);
-      poly([[.32,.04],[.21,.14],[.12,.24],[.19,.36],[.30,.22]],"#c08a31","#936125",.006);
-      // Eye slits are aligned to tracked eye centers instead of a fixed forehead angle.
-      const ey=clamp(p.eyeY,-.30,.02),ex=p.eyeX,half=p.eyeHalf;
-      for(const sign of [-1,1]){
-        const x=ex+sign*half,w=.103;
-        poly([[x-w-.022,ey-.047],[x+w+.022,ey-.055],[x+w+.015,ey+.048],[x-w-.012,ey+.036]],"#39191c","#754520",.009);
-        const slit=[[x-w,ey-.025],[x+w,ey-.032],[x+w*.88,ey+.016],[x-w*.88,ey+.013]];
-        c.shadowColor="#53dfff";c.shadowBlur=Math.max(3,p.w*.045);
-        poly(slit,"#d6faff");c.shadowBlur=0;
-        poly([[x-w*.82,ey-.014],[x+w*.85,ey-.019],[x+w*.75,ey+.003],[x-w*.75,ey+.004]],"#ffffff");
+      c.lineJoin="round";c.lineCap="round";
+      const shell=MASK_OVAL.map(edge);
+      const shellGrad=c.createLinearGradient(center.x-scale*.5,center.y-scale*.6,center.x+scale*.5,center.y+scale*.7);
+      shellGrad.addColorStop(0,"#ef5e50");shellGrad.addColorStop(.23,"#a91d2c");shellGrad.addColorStop(.55,"#560c1c");shellGrad.addColorStop(.75,"#b72c36");shellGrad.addColorStop(1,"#340814");
+      flat(shell,shellGrad,"#310911",Math.max(1,scale*.012));
+      // Perimeter plates follow 36 actual facial landmarks including jaw and temples.
+      for(let i=0;i<MASK_OVAL.length;i+=2){
+        const a=MASK_OVAL[i],b=MASK_OVAL[(i+1)%MASK_OVAL.length],d=MASK_OVAL[(i+2)%MASK_OVAL.length];
+        metal([edge(a),edge(b),edge(d),inset(d,.22),inset(a,.22)],i%4===0?red:darkRed);
       }
-      // Mechanical mouth seam, chin insert and bright rim accents.
-      poly([[-.14,.24],[-.09,.28],[.09,.28],[.14,.24],[.115,.31],[-.115,.31]],"#3c2420","#805423",.006);
-      poly([[-.13,.37],[-.095,.47],[.095,.47],[.13,.37],[.07,.395],[-.07,.395]],"#dba64a","#825222",.006);
-      c.lineCap="round";c.lineWidth=.006;c.strokeStyle=highlight;c.globalAlpha=.7;
-      c.beginPath();c.moveTo(-.33,-.30);c.lineTo(-.24,-.43);c.lineTo(-.11,-.45);c.moveTo(.33,-.30);c.lineTo(.24,-.43);c.lineTo(.11,-.45);c.stroke();
-      c.globalAlpha=1;
+      // Landmark-based gold faceplate. Each anatomical side has its own geometry;
+      // it naturally compresses on the far side when the head turns.
+      const sides=[
+        {fore:109,temple:54,upper:103,brow:70,innerBrow:107,outer:33,inner:133,cheek:234,midcheek:93,lower:132,jaw:172,chin:149,mouth:61,nose:98},
+        {fore:338,temple:284,upper:332,brow:300,innerBrow:336,outer:263,inner:362,cheek:454,midcheek:323,lower:361,jaw:397,chin:378,mouth:291,nose:327}
+      ];
+      const top=P(10,.06),browMid=P(168,.07),nose=P(1,.075),noseBase=P(2,.07),lip=P(0,.045),lowLip=P(17,.045),chin=P(152,.04);
+      const topCenter=mix(top,browMid,.13);
+      // Gold backing spans both sides and follows the measured face outline.
+      const sideShape=a=>[inset(a.fore,.10,.05),inset(a.temple,.13,.05),inset(a.cheek,.13,.035),inset(a.midcheek,.18,.04),inset(a.jaw,.14,.035),inset(a.chin,.10,.04)];
+      const backing=[topCenter,...sideShape(sides[0]),chin,...sideShape(sides[1]).reverse()];
+      metal(backing,gold,.06);
+      // Paint far side first using average landmark depth.
+      const ordered=sides.slice().sort((a,b)=>pts[b.cheek].z-pts[a.cheek].z);
+      for(const a of ordered){
+        const temple=inset(a.temple,.13,.05),fore=inset(a.fore,.1,.05);
+        const brow=P(a.brow,.055),ib=P(a.innerBrow,.06),outer=P(a.outer,.045),inner=P(a.inner,.055);
+        const cheek=inset(a.cheek,.13,.035),midcheek=inset(a.midcheek,.18,.04),jaw=inset(a.jaw,.14,.035),ch=inset(a.chin,.10,.04);
+        const mouth=P(a.mouth,.035),nside=P(a.nose,.045);
+        const eye=mid(outer,inner);
+        const upperEye=mix(eye,brow,.28),lowerEye=mix(eye,midcheek,.20);
+        metal([topCenter,fore,temple,brow,ib,browMid],gold,.10);
+        metal([temple,cheek,midcheek,lowerEye,outer,brow],gold,-.06);
+        metal([lowerEye,inner,browMid,nose,nside,midcheek],gold,.03);
+        metal([midcheek,nside,noseBase,lip,mouth,jaw],gold,.10);
+        metal([jaw,mouth,lowLip,chin,ch],darkGold,.12);
+        // Bevel traces, jawline and temple seams.
+        line([fore,temple,brow], "#ffe0a1",.006);
+        line([cheek,midcheek,jaw,ch],"#6c3f20",.007);
+        line([midcheek,nside,mouth],"#8a5523",.004);
+        // Each eye slit is a projected quadrilateral anchored to real eyelid corners.
+        const axis=mSub(inner,outer),span=Math.hypot(axis.x,axis.y);
+        if(span>scale*.035){
+          const down=mUnit(mSub(pts[152],pts[10]));
+          const A=mix(outer,inner,-.09),B=mix(outer,inner,1.08);
+          const q=(v,n)=>mAdd(v,mMul(down,scale*n));
+          const socket=[q(A,-.045),q(B,-.045),q(B,.044),q(A,.025)];
+          flat(socket,"#201b22","#8c5d2c",Math.max(1,scale*.007));
+          const slit=[q(A,-.019),q(B,-.022),q(B,.018),q(A,.009)];
+          c.shadowColor="#62deff";c.shadowBlur=Math.max(4,scale*.065);
+          flat(slit,"#90edff");c.shadowBlur=0;
+          flat([q(mix(A,B,.08),-.009),q(mix(A,B,.93),-.012),q(mix(A,B,.89),.005),q(mix(A,B,.12),.002)],"#f4ffff");
+        }
+      }
+      // Raised 3D nose bridge and sculpted centreline.
+      metal([browMid,P(98,.045),nose,noseBase],gold,.11);
+      metal([browMid,nose,noseBase,P(327,.045)],darkGold,.14);
+      const ml=P(61,.035),mr=P(291,.035),mouthMid=mid(lip,lowLip);
+      const mouthA=mix(ml,mouthMid,.24),mouthB=mix(mr,mouthMid,.24);
+      const seam=[mouthA,mix(mouthA,lowLip,.55),mix(mouthB,lowLip,.55),mouthB];
+      flat(seam,"#311d18","#805022",Math.max(.7,scale*.006));
+      metal([mix(lowLip,chin,.32),mix(P(149),chin,.30),chin,mix(P(378),chin,.30)],gold,.12);
+      line([mix(topCenter,edge(10),.5),edge(10)],"#f6b06e",.006);
     }finally{c.restore();}
   }
   function update(video,now){
@@ -616,14 +679,11 @@ const ironMask=(()=>{
       const result=model.detectForVideo(video,now);
       const raw=maskGeometry(result.faceLandmarks?.[0],layer.width,layer.height);
       if(raw){
-        if(!pose)pose=raw;else{
-          const alpha=.65;for(const k of ["x","y","w","h","eyeY","eyeX","eyeHalf","yaw"])pose[k]+=(raw[k]-pose[k])*alpha;
-          const delta=Math.atan2(Math.sin(raw.angle-pose.angle),Math.cos(raw.angle-pose.angle));pose.angle+=delta*alpha;
-        }
-        draw(pose);last=now;status.textContent="Face locked";
+        pose=smoothMaskPose(pose,raw);
+        draw(pose);last=now;status.textContent="3D landmark fit locked";
       }else{clear();status.textContent="Face not detected";}
     }catch(e){clear();status.textContent="Face tracking unavailable — toggle to retry";loadError=true;console.warn("Face inference",e);enabled=false;button.setAttribute("aria-pressed","false");button.textContent="🛡️ Iron mask: Off";if(model){try{model.close();}catch{}model=null;}}
-    finally{next=now+Math.max(80,(performance.now()-started)*2.5);}
+    finally{next=now+Math.max(55,(performance.now()-started)*2.5);}
   }
   button.onclick=()=>{
     enabled=!enabled;button.setAttribute("aria-pressed",String(enabled));button.textContent="🛡️ Iron mask: "+(enabled?"On":"Off");
