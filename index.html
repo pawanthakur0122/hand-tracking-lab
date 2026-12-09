@@ -64,14 +64,14 @@ button {
 
 .camera-stage{position:relative;width:100%;max-width:640px;margin:14px auto}
 .camera-stage #canvas{display:block;box-sizing:border-box;width:100%}
-#effects{position:absolute;inset:0;width:100%;height:100%;border:0;pointer-events:none}
+#effects{position:absolute;z-index:2;inset:0;width:100%;height:100%;border:0;pointer-events:none}
 .fx-toolbar{display:flex;flex-wrap:wrap;justify-content:center;gap:7px;max-width:640px;margin:12px auto}
 .fx-toolbar button{background:#18253a;border:1px solid #475569;font-size:14px;padding:10px 12px;margin:0}
 .fx-toolbar button[aria-pressed="true"]{background:#075985;border-color:#7dd3fc;box-shadow:0 0 12px #38bdf855}
 .fx-help{color:#cbd5e1;font-size:13px;line-height:1.5;max-width:640px;margin:8px auto}
 .fx-toggle{font-size:13px;color:#cbd5e1}
 
-#ink{position:absolute;inset:0;width:100%;height:100%;border:0;pointer-events:none;border-radius:12px}
+#ink{position:absolute;z-index:3;inset:0;width:100%;height:100%;border:0;pointer-events:none;border-radius:12px}
 .camera-stage #canvas{border:0;outline:1px solid #334155}
 .ink-tools{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;margin:10px auto;color:#cbd5e1;font-size:14px}
 .ink-tools button{padding:9px 12px;font-size:13px;background:#24354c}
@@ -83,7 +83,7 @@ button {
 
 <body>
 
-<h2>NEXUS ELEMENTAL LAB</h2>
+<h2>NEXUS ELEMENTAL LAB</h2><p class="fx-help">Version 3.1 · always-on effects</p>
 
 <p id="status">Tap Start Camera</p>
 
@@ -101,7 +101,7 @@ button {
 <button type="button" data-effect="off" aria-pressed="false">Off</button>
 </div>
 
-<p class="fx-help">Choose an element to activate it immediately whenever your hand is visible. Any hand angle or gesture works. Move closer to enlarge the effect, farther to shrink it. Fire grows over time and a fist boosts its power. Point only your index finger to draw at the same time. Select Off to disable elemental effects.</p>
+<p class="fx-help">Select an element: it runs continuously and follows any visible hand. Without a hand, it previews in the centre. Move closer for a bigger effect, farther for a smaller one. Fire charges over time. Point with your index finger to draw separately. Select Off to stop effects.</p>
 <div class="ink-tools">
 <label><input type="checkbox" id="air-draw" checked> Air drawing</label>
 <label>Ink <input type="color" id="ink-color" value="#38e8ff"></label>
@@ -109,7 +109,7 @@ button {
 <button type="button" id="undo-ink">Undo</button>
 <button type="button" id="clear-ink">Clear drawing</button>
 </div>
-<div class="fx-readout"><span>Mode: <strong id="fx-state">Waiting for hand</strong></span><span>Hand angle: <strong id="hand-angle">--</strong></span><span>Fire power: <strong id="fire-power">0%</strong></span></div>
+<div class="fx-readout"><span>Mode: <strong id="fx-state">Waiting for hand</strong></span><span>Hand angle: <strong id="hand-angle">--</strong></span><span>Fire power: <strong id="fire-power">0%</strong></span><span>Renderer: <strong id="fx-render">Starting</strong></span></div>
 <label class="fx-toggle"><input type="checkbox" id="show-landmarks" checked> Show hand landmarks</label>
 <div class="camera-stage">
 <canvas id="canvas" width="640" height="480"></canvas>
@@ -268,154 +268,171 @@ const ink=(()=>{
   return {update,lift};
 })();
 
-/* Elemental FX: independent from driving controls. */
-const fx = (() => {
-  const layer = $("effects"), g = layer.getContext("2d");
-  const colors = {
-    fire:["#fff5a6","#ffb02e","#ff642e","#e83239"],
-    water:["#e0faff","#62dcff","#27a8ff","#4264e8"],
-    lightning:["#ffffff","#a4dfff","#727cff","#b197ff"],
-    magic:["#ffffff","#f0aaff","#a78bfa","#ffdc83"],
-    ice:["#ffffff","#c9f3ff","#74d3ef","#98b9ff"]
-  };
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const rnd = (a,b) => a + Math.random()*(b-a);
-  const particles = [], sprites = {};
-  let mode="fire", hand=null, anchor=null, seen=0, raf=0, prev=0, budget=0, boltAt=0, bolts=[];
-  let charge=0, intensity=0, proximity=0.6, lastPoseAt=0;
-  function sprite(color) {
-    if (sprites[color]) return sprites[color];
-    const c=document.createElement("canvas"); c.width=c.height=48;
-    const p=c.getContext("2d"), grad=p.createRadialGradient(24,24,0,24,24,24);
-    grad.addColorStop(0,"#ffffff"); grad.addColorStop(.22,color);
-    grad.addColorStop(.55,color+"88"); grad.addColorStop(1,color+"00");
-    p.fillStyle=grad; p.fillRect(0,0,48,48);
-    return sprites[color]=c;
-  }
-  function resize() {
-    const scale=Math.min(1,800/Math.max(canvas.width,canvas.height));
+/* Always-on elemental renderer. Only the selection controls activation.
+   No gesture, angle, drawing state or recognition confidence gates. */
+const fx=(()=>{
+  const layer=$("effects"), g=layer.getContext("2d");
+  const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  const palettes={fire:["#fff5b0","#ffc43d","#ff791c","#eb3926"],water:["#c8f7ff","#73dbff","#299cff","#1668d8"],lightning:["#ffffff","#a7dcff","#6175ff","#b79aff"],magic:["#ffffff","#ffb5f5","#ad77ff","#ffd67d"],ice:["#ffffff","#d5faff","#75d9ff","#a2b5ff"]};
+  let mode="fire", hand=null, anchor=null, raf=0, previous=0, budget=0, charge=0, power=0, paused=false;
+  let bolts=[], boltAt=0, lastHud=0;
+  const particles=[], sprites=new Map();
+  const maxParticles=reduced?110:340;
+  function resize(){
+    const scale=Math.min(1,800/Math.max(canvas.width||640,canvas.height||480));
     const w=Math.max(1,Math.round(canvas.width*scale)),h=Math.max(1,Math.round(canvas.height*scale));
-    if(layer.width!==w||layer.height!==h){
-      layer.width=w;layer.height=h;particles.length=0;anchor=null;bolts=[];
+    if(layer.width!==w||layer.height!==h){layer.width=w;layer.height=h;particles.length=0;anchor=null;bolts=[];}
+  }
+  function sprite(color){
+    if(sprites.has(color))return sprites.get(color);
+    const c=document.createElement("canvas");c.width=c.height=64;
+    const p=c.getContext("2d"),grad=p.createRadialGradient(32,32,0,32,32,32);
+    grad.addColorStop(0,"#ffffff");grad.addColorStop(.16,color);grad.addColorStop(.5,color+"a0");grad.addColorStop(1,color+"00");
+    p.fillStyle=grad;p.fillRect(0,0,64,64);sprites.set(color,c);return c;
+  }
+  function glow(color,x,y,w,h,alpha){
+    g.globalAlpha=alpha;g.drawImage(sprite(color),x-w/2,y-h/2,w,h);
+  }
+  function spawn(x,y,size,vx,vy){
+    if(particles.length>=maxParticles)return;
+    const a=rnd(0,Math.PI*2),k=size/52,spread=rnd(0,size*.36);
+    let dx=Math.cos(a)*rnd(20,95)*k-vx*.12,dy=Math.sin(a)*rnd(20,90)*k-vy*.12;
+    let grav=0,life=rnd(.32,.85),r=rnd(3,9)*k;
+    if(mode==="fire"){dx*=.55;dy=-rnd(95,220)*k;grav=-35*k;life=rnd(.45,1.05);r=rnd(7,17)*k;}
+    if(mode==="water"){dx*=1.6;dy=-rnd(45,110)*k;grav=250*k;life=rnd(.5,1.05);}
+    if(mode==="lightning"){dx*=1.5;dy*=1.5;life*=.55;}
+    if(mode==="ice"){dy=rnd(15,65)*k;grav=22*k;life*=1.5;}
+    if(mode==="magic"){life*=1.4;dx*=1.3;}
+    particles.push({x:x+Math.cos(a)*spread,y:y+Math.sin(a)*spread,dx,dy,grav,life,max:life,r:Math.max(1,r),color:palettes[mode][Math.floor(rnd(0,4))],kind:mode,spin:rnd(0,6.28)});
+  }
+  function flame(x,y,size,t){
+    g.globalCompositeOperation="lighter";
+    glow("#ff791c",x,y-size*.55,size*2.1,size*2.6,.26);
+    // Layered tapered tongues, visible immediately even before particles build.
+    for(let i=0;i<5;i++){
+      const w=size*(.85-i*.105),h=size*(1.8+i*.35);
+      const sx=x+Math.sin(t*.005+i*1.7)*size*.18, base=y+size*.18;
+      const bend=Math.sin(t*.007+i)*size*.28;
+      const grad=g.createLinearGradient(0,base,0,base-h);
+      grad.addColorStop(0,"#fff7c2");grad.addColorStop(.22,i>2?"#ffe05e":"#ffad25");
+      grad.addColorStop(.65,"#ff5022");grad.addColorStop(1,"rgba(255,48,10,0)");
+      g.globalAlpha=.44;g.fillStyle=grad;
+      g.beginPath();g.moveTo(sx-w/2,base);
+      g.bezierCurveTo(sx-w*.95,base-h*.35,sx+bend-w*.2,base-h*.74,sx+bend,base-h);
+      g.bezierCurveTo(sx+bend+w*.18,base-h*.65,sx+w*.9,base-h*.3,sx+w/2,base);
+      g.quadraticCurveTo(sx,base+size*.23,sx-w/2,base);g.fill();
     }
   }
-  function spawn(x,y,size) {
-    if(particles.length >= (reduced?100:460))return;
-    const a=rnd(0,Math.PI*2), spread=rnd(0,size*.45), k=size/55;
-    let vx=Math.cos(a)*rnd(18,90)*k, vy=Math.sin(a)*rnd(20,85)*k;
-    let gravity=0,life=rnd(.35,.8),r=rnd(4,13)*k;
-    if(mode==="fire"){vx*=.6;vy=-rnd(105,255)*k;gravity=-80*k;life=rnd(.48,1.15);r=rnd(8,21)*k; if(Math.random()<.13){r*=.24;vy*=1.45;life*=1.15;}}
-    if(mode==="water"){vy=-rnd(30,100)*k;vx*=1.6;gravity=220*k;life=rnd(.5,1);}
-    if(mode==="lightning"){vx*=2;vy*=2;r*=.65;life*=.55;}
-    if(mode==="magic"){vx*=1.4;vy*=1.4;life*=1.4;}
-    if(mode==="ice"){vy=rnd(12,55)*k;gravity=18*k;life*=1.5;}
-    particles.push({x:x+Math.cos(a)*spread,y:y+Math.sin(a)*spread,vx,vy,gravity,
-      life,maxLife:life,r,color:colors[mode][Math.floor(rnd(0,4))],kind:mode,spin:rnd(0,Math.PI*2)});
+  function water(x,y,size,t){
+    g.globalCompositeOperation="source-over";
+    glow("#299cff",x,y,size*2.1,size*2.1,.38);
+    for(let j=0;j<3;j++){
+      g.globalAlpha=.8-j*.17;g.strokeStyle=palettes.water[j];g.lineWidth=Math.max(2,size*(.095-j*.018));g.lineCap="round";
+      g.beginPath();
+      for(let i=0;i<=32;i++){const a=i/32*Math.PI*2,r=size*(.48+j*.19+.07*Math.sin(a*3+t*.006+j));const px=x+Math.cos(a)*r,py=y+Math.sin(a)*r*.72;i?g.lineTo(px,py):g.moveTo(px,py);}
+      g.stroke();
+    }
   }
-  function render(now) {
-    raf=0;
-    const dt=Math.min(.05,Math.max(.001,(now-(prev||now-16))/1000));prev=now;
+  function lightning(x,y,size,t){
+    g.globalCompositeOperation="source-over";
+    glow("#6175ff",x,y,size*2.2,size*2.2,.35);
+    if(!bolts.length||t-boltAt>(reduced?450:160)){
+      boltAt=t;bolts=Array.from({length:reduced?2:5},()=>{
+        const a=rnd(0,Math.PI*2),len=rnd(.8,1.8),pts=[[0,0]];
+        for(let i=1;i<=7;i++){const d=len*i/7,j=i===7?0:rnd(-.24,.24);pts.push([Math.cos(a)*d-Math.sin(a)*j,Math.sin(a)*d+Math.cos(a)*j]);}return pts;
+      });
+    }
+    g.globalAlpha=.9;g.lineCap="round";g.lineJoin="round";
+    for(const pts of bolts){g.beginPath();pts.forEach((p,i)=>i?g.lineTo(x+p[0]*size,y+p[1]*size):g.moveTo(x,y));g.strokeStyle="#637dff";g.lineWidth=5;g.stroke();g.strokeStyle="#eefaff";g.lineWidth=1.7;g.stroke();}
+  }
+  function magic(x,y,size,t){
+    g.globalCompositeOperation="lighter";glow("#ad77ff",x,y,size*2.1,size*2.1,.55);
+    for(let j=0;j<3;j++){g.globalAlpha=.65;g.strokeStyle=palettes.magic[j+1];g.lineWidth=2;g.beginPath();g.ellipse(x,y,size*(.55+j*.16),size*(.28+j*.1),t*.001+j,0,Math.PI*2);g.stroke();}
+  }
+  function ice(x,y,size,t){
+    g.globalCompositeOperation="source-over";glow("#75d9ff",x,y,size*1.9,size*1.9,.35);
+    g.globalAlpha=.8;g.strokeStyle="#d5faff";g.lineWidth=2.5;
+    for(let i=0;i<6;i++){const a=i*Math.PI/3+t*.0003,dx=Math.cos(a),dy=Math.sin(a);
+      g.beginPath();g.moveTo(x,y);g.lineTo(x+dx*size*.85,y+dy*size*.85);
+      for(const d of [-.55,.55]){g.moveTo(x+dx*size*.52,y+dy*size*.52);g.lineTo(x+dx*size*.52+Math.cos(a+d)*size*.24,y+dy*size*.52+Math.sin(a+d)*size*.24);}g.stroke();
+    }
+  }
+  const cores={fire:flame,water,lightning,magic,ice};
+  function render(now){
+    raf=0;if(paused||mode==="off")return;
+    // RAF and inference timestamps never determine whether the effect is enabled.
+    const dt=clamp(previous?(now-previous)/1000:1/60,.001,.1);previous=now;
+    try{
+      resize();g.clearRect(0,0,layer.width,layer.height);
+      const short=Math.min(layer.width,layer.height);
+      const target=hand||{x:.5,y:.67,scale:.16,fist:false};
+      const tx=target.x*layer.width,ty=target.y*layer.height;
+      if(!anchor)anchor={x:tx,y:ty,scale:target.scale,vx:0,vy:0};
+      const oldX=anchor.x,oldY=anchor.y,w=1-Math.exp(-dt*30);
+      anchor.x+=(tx-anchor.x)*w;anchor.y+=(ty-anchor.y)*w;anchor.scale+=(target.scale-anchor.scale)*w;
+      anchor.vx+=(clamp((anchor.x-oldX)/dt,-1200,1200)-anchor.vx)*.3;anchor.vy+=(clamp((anchor.y-oldY)/dt,-1200,1200)-anchor.vy)*.3;
+      const proximity=clamp(anchor.scale/.18,.18,2.35);
+      charge=mode==="fire"?Math.min(1,charge+dt/3.5):0;
+      const goal=mode==="fire"?clamp(proximity*(.75+charge*1.15)*(target.fist?1.35:1),.16,3.6):proximity;
+      power+=(goal-power)*(1-Math.exp(-dt*9));
+      const size=clamp(short*(mode==="fire"?.115:.10)*Math.max(.2,power),short*.045,short*.43);
+      const x=anchor.x,y=anchor.y;
+      g.save();try{
+        cores[mode](x,y,size,now);
+        budget+=dt*(reduced?30:mode==="fire"?90+power*55:85);
+        const n=Math.min(22,Math.floor(budget));budget-=n;
+        for(let i=0;i<n;i++)spawn(x,y,size,anchor.vx,anchor.vy);
+        for(let i=particles.length-1;i>=0;i--){
+          const p=particles[i];p.life-=dt;if(p.life<=0){particles.splice(i,1);continue;}
+          p.dy+=p.grav*dt;p.x+=p.dx*dt;p.y+=p.dy*dt;
+          const fade=p.life/p.max,r=Math.max(.5,p.r*(.6+fade*.55));
+          g.globalAlpha=Math.min(.92,fade*1.4);
+          g.globalCompositeOperation=p.kind==="fire"||p.kind==="magic"?"lighter":"source-over";
+          if(p.kind==="water"){g.fillStyle=p.color;g.beginPath();g.ellipse(p.x,p.y,r*.6,r*1.2,-p.dx*.002,0,Math.PI*2);g.fill();}
+          else if(p.kind==="ice"){g.strokeStyle=p.color;g.lineWidth=1.5;g.beginPath();for(let j=0;j<3;j++){const a=p.spin+now*.001+j*Math.PI/3;g.moveTo(p.x-Math.cos(a)*r,p.y-Math.sin(a)*r);g.lineTo(p.x+Math.cos(a)*r,p.y+Math.sin(a)*r);}g.stroke();}
+          else g.drawImage(sprite(p.color),p.x-r*1.5,p.y-r*1.5,r*3,r*3);
+        }
+      }finally{g.restore();}
+      if(now-lastHud>100){lastHud=now;$("fire-power").textContent=mode==="fire"?Math.round(clamp(power/3.6,0,1)*100)+"%":"0%";$("fx-render").textContent="Rendering · "+particles.length+" particles";}
+    }catch(e){
+      $("fx-render").textContent="Render error: "+(e.message||e);
+      console.error("Elemental renderer",e);
+      // Keep the animation loop alive and avoid retaining a broken particle.
+      particles.length=0;bolts=[];budget=0;
+    }
+    if(!paused&&mode!=="off")raf=requestAnimationFrame(render);
+  }
+  function ensure(){if(!paused&&mode!=="off"&&!raf)raf=requestAnimationFrame(render);}
+  function update(lm,category){
+    if(lm&&lm.length>=21){
+      const ids=[0,5,9,13,17];
+      const x=1-ids.reduce((sum,i)=>sum+lm[i].x,0)/ids.length;
+      const y=ids.reduce((sum,i)=>sum+lm[i].y,0)/ids.length;
+      const width=canvas.width||640,height=canvas.height||480,short=Math.min(width,height);
+      const d=(a,b)=>Math.hypot((lm[a].x-lm[b].x)*width,(lm[a].y-lm[b].y)*height)/short;
+      const scale=Math.max(d(0,9),d(5,17),d(0,5),d(0,17));
+      if([x,y,scale].every(Number.isFinite)){
+        hand={x:clamp(x,0,1),y:clamp(y,0,1),scale:clamp(scale,.025,.8),fist:category?.categoryName==="Closed_Fist"};
+      }
+    }else hand=null;
+    $("fx-state").textContent=mode==="off"?"Effects off":hand?mode+" · hand tracking":mode+" · preview (show hand)";
+    ensure();
+  }
+  function stop(){paused=true;if(raf)cancelAnimationFrame(raf);raf=0;previous=0;hand=null;anchor=null;particles.length=0;g.clearRect(0,0,layer.width,layer.height);}
+  function resume(){paused=false;ensure();}
+  document.querySelectorAll("[data-effect]").forEach(b=>b.addEventListener("click",()=>{
+    mode=b.dataset.effect;particles.length=0;bolts=[];budget=0;power=0;charge=0;previous=0;
+    document.querySelectorAll("[data-effect]").forEach(btn=>btn.setAttribute("aria-pressed",String(btn===b)));
     g.clearRect(0,0,layer.width,layer.height);
-    const fresh=hand&&now-seen<350;
-    const active=fresh&&mode!=="off";
-    if(mode==="fire"){
-      const target=active?clamp(hand.proximity*(0.65+charge*0.95)*(hand.fist?1.4:1),0.12,3.6):0;
-      if(active)charge=Math.min(1,charge+dt/(hand.fist?1.2:3.5));else charge=Math.max(0,charge-dt*2.5);
-      intensity+=(target-intensity)*(1-Math.exp(-dt*(target<intensity?10:5)));
-      $("fire-power").textContent=Math.round(clamp(intensity/3.6,0,1)*100)+"%";
-    } else {charge=0;intensity=0;$("fire-power").textContent="0%";}
-    if(fresh){
-      if(!anchor)anchor={x:hand.x,y:hand.y,size:hand.size};
-      const weight=1-Math.exp(-dt*26);
-      for(const key of ["x","y","size"])anchor[key]+=(hand[key]-anchor[key])*weight;
-    }else anchor=null;
-    if(active&&anchor){
-      const {x,y}=anchor;
-      const size=mode==="fire"?clamp(Math.min(layer.width,layer.height)*.14*intensity,12,Math.min(layer.width,layer.height)*.52):anchor.size;
-      budget+=dt*(reduced?40:mode==="fire"?100+intensity*95:78);
-      const count=Math.min(20,Math.floor(budget));budget-=count;
-      for(let i=0;i<count;i++)spawn(x,y,size);
-      g.save();g.globalCompositeOperation="lighter";g.globalAlpha=.42;
-      g.drawImage(sprite(colors[mode][1]),x-size,y-size,size*2,size*2);
-      if(mode==="fire"){
-        // Tall, layered flame core remains attached to the palm while sparks rise.
-        for(let j=0;j<4;j++){
-          const h=size*(1.55+j*.48),w=size*(1.2-j*.17);
-          const sway=Math.sin(now*.006+j*1.7)*size*.13;
-          g.globalAlpha=.17+intensity*.035;
-          g.drawImage(sprite(colors.fire[j===3?0:2-j]),x-w/2+sway,y-h*.86,w,h);
-        }
-      }
-      g.restore();
-      if(mode==="lightning"){
-        if(now-boltAt>(reduced?450:140)||!bolts.length){
-          boltAt=now;
-          bolts=Array.from({length:reduced?2:4},()=>{
-            const a=rnd(0,Math.PI*2),len=size*rnd(.8,1.9), pts=[[0,0]];
-            for(let i=1;i<=6;i++){const d=len*i/6,j=i===6?0:rnd(-size*.22,size*.22);pts.push([Math.cos(a)*d-Math.sin(a)*j,Math.sin(a)*d+Math.cos(a)*j]);}
-            return pts;
-          });
-        }
-        g.save();g.translate(x,y);g.lineCap="round";g.lineJoin="round";
-        for(const pts of bolts){g.beginPath();pts.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));
-          g.strokeStyle="#668cff88";g.lineWidth=5;g.stroke();g.strokeStyle="#d9edff";g.lineWidth=1.5;g.stroke();}
-        g.restore();
-      }
-    }else{budget=0;bolts=[];}
-    g.save();
-    for(let i=particles.length-1;i>=0;i--){
-      const p=particles[i];p.life-=dt;
-      if(p.life<=0){particles.splice(i,1);continue;}
-      p.vy+=p.gravity*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;
-      const fade=p.life/p.maxLife,r=p.r*(.6+fade*.7);
-      g.globalAlpha=Math.min(1,fade*1.5);
-      g.globalCompositeOperation=p.kind==="water"||p.kind==="ice"?"source-over":"lighter";
-      if(p.kind==="water"){
-        g.fillStyle=p.color;g.beginPath();g.ellipse(p.x,p.y,r*.55,r*.95,-p.vx*.002,0,Math.PI*2);g.fill();
-        g.fillStyle="#e9fdff";g.beginPath();g.arc(p.x-r*.15,p.y-r*.3,Math.max(.7,r*.2),0,Math.PI*2);g.fill();
-      }else if(p.kind==="ice"){
-        g.save();g.translate(p.x,p.y);g.rotate(p.spin+now*.001);g.strokeStyle=p.color;g.lineWidth=1.5;g.beginPath();
-        for(let k=0;k<3;k++){const a=k*Math.PI/3;g.moveTo(-Math.cos(a)*r,-Math.sin(a)*r);g.lineTo(Math.cos(a)*r,Math.sin(a)*r);}
-        g.stroke();g.restore();
-      }else{
-        g.drawImage(sprite(p.color),p.x-r*1.7,p.y-r*1.7,r*3.4,r*3.4);
-        if(p.kind==="magic"&&i%4===0){g.strokeStyle=p.color;g.lineWidth=1;g.beginPath();g.moveTo(p.x-r,p.y);g.lineTo(p.x+r,p.y);g.moveTo(p.x,p.y-r);g.lineTo(p.x,p.y+r);g.stroke();}
-      }
-    }
-    g.restore();
-    if(active||particles.length||intensity>.015)raf=requestAnimationFrame(render);else{prev=0;intensity=0;$("fire-power").textContent="0%";}
-  }
-  function update(landmarks,category,world) {
-    resize();
-    const now=performance.now();
-    const pose=handPose(landmarks,layer.width,layer.height,category,world);
-    const drawing=ink.update(pose,now);
-    if(!pose){
-      hand=null;anchor=null;lastPoseAt=0;
-      $("fx-state").textContent="Waiting for hand";$("hand-angle").textContent="--";return;
-    }
-    if(lastPoseAt&&now-lastPoseAt>350){charge=0;proximity=0.6;}
-    const dt=lastPoseAt?clamp((now-lastPoseAt)/1000,.01,.15):.04;
-    lastPoseAt=now;
-    const active=mode!=="off"; // The selected effect follows every detected hand, independent of gesture.
-    const scale=pose.size/Math.min(layer.width,layer.height);
-    const targetProximity=clamp(scale/.18,.16,2.1);
-    proximity+=(targetProximity-proximity)*(1-Math.exp(-dt*12));
-    hand={x:pose.x*layer.width,y:pose.y*layer.height,size:clamp(pose.size*.8,12,Math.min(layer.width,layer.height)*.4),active,fist:pose.fist,proximity};
-    seen=now;
-    $("hand-angle").textContent=Math.round(pose.angle)%360+"°";
-    $("fx-state").textContent=(active?(mode==="fire"&&pose.fist?"Fire boost":mode+" active"):"Effects off")+(drawing?" + drawing":"");
-    if(mode!=="off"&&(active||particles.length)&&!raf)raf=requestAnimationFrame(render);
-  }
-  function clear(){hand=null;anchor=null;particles.length=0;bolts=[];budget=0;prev=0;charge=0;intensity=0;proximity=.6;lastPoseAt=0;ink.lift();if(raf)cancelAnimationFrame(raf);raf=0;g.clearRect(0,0,layer.width,layer.height);$("fire-power").textContent="0%";}
-  document.querySelectorAll("[data-effect]").forEach(button=>button.addEventListener("click",()=>{
-    mode=button.dataset.effect;
-    document.querySelectorAll("[data-effect]").forEach(b=>b.setAttribute("aria-pressed",String(b===button)));
-    particles.length=0;bolts=[];budget=0;charge=0;intensity=0;anchor=null;g.clearRect(0,0,layer.width,layer.height);$("fire-power").textContent="0%";
-    $("fx-state").textContent=mode==="off"?"Effects off":hand&&performance.now()-seen<350?mode+" active":"Waiting for hand";
-    if(mode!=="off"&&hand&&performance.now()-seen<350&&!raf)raf=requestAnimationFrame(render);
+    $("fire-power").textContent="0%";
+    $("fx-state").textContent=mode==="off"?"Effects off":hand?mode+" · hand tracking":mode+" · preview (show hand)";
+    $("fx-render").textContent=mode==="off"?"Off":"Starting";
+    if(mode==="off"){if(raf)cancelAnimationFrame(raf);raf=0;}else{paused=false;ensure();}
   }));
-  return {update,clear};
+  $("fx-state").textContent="fire · preview (show hand)";
+  ensure();
+  return {update,clear:stop,resume};
 })();
 
 function distance(a, b) {
@@ -489,6 +506,9 @@ $("start").onclick = async () => {
     );
 
     running = true;
+    lastVideoTime = -1;
+    lastInference = 0;
+    fx.resume();
     $("status").textContent = "Show your hand";
     requestAnimationFrame(track);
 
@@ -512,6 +532,7 @@ function track(now) {
 
     if (now - lastInference > 300) {
       ink.lift();
+      fx.update(null);
       brake();
       handX = null;
       palmSize = null;
@@ -557,7 +578,8 @@ function track(now) {
       video, 0, 0, canvas.width, canvas.height
     );
 
-    const landmarks = result.landmarks[0];
+    const landmarks = result.landmarks?.[0];
+    fx.update(landmarks, result.gestures?.[0]?.[0]);
 
     if (landmarks && $("show-landmarks").checked) {
 
@@ -576,7 +598,12 @@ function track(now) {
     }
 
     ctx.restore();
-    fx.update(landmarks, result.gestures[0]?.[0], result.worldLandmarks?.[0]);
+    // Drawing and pose diagnostics cannot disable the element renderer.
+    try {
+      const pose=handPose(landmarks,canvas.width,canvas.height,result.gestures?.[0]?.[0],result.worldLandmarks?.[0]);
+      ink.update(pose,performance.now());
+      $("hand-angle").textContent=pose?Math.round(pose.angle)%360+"°":"--";
+    }catch(e){ink.lift();console.warn("Air drawing",e);}
 
     if (!landmarks) {
 
@@ -591,7 +618,7 @@ function track(now) {
       return;
     }
 
-    const category = result.gestures[0]?.[0];
+    const category = result.gestures?.[0]?.[0];
 
     const gesture = category?.categoryName || "Unknown";
     const confidence = category?.score || 0;
@@ -661,7 +688,8 @@ function track(now) {
 
   } catch (error) {
     running = false;
-    fx.clear();
+    fx.update(null);
+    ink.lift();
     brake();
     stream?.getTracks().forEach(t => t.stop());
     $("status").textContent = error.message;
@@ -688,6 +716,7 @@ $("calibrate").onclick = () => {
 window.addEventListener("pagehide", () => {
   running = false;
   fx.clear();
+  ink.lift();
   brake();
   stream?.getTracks().forEach(t => t.stop());
 });
