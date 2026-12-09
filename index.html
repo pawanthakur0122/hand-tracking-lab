@@ -78,12 +78,17 @@ button {
 .ink-tools input[type="color"]{width:36px;height:32px;border:0;background:none}
 .fx-readout{max-width:640px;margin:8px auto;display:flex;justify-content:center;gap:14px;flex-wrap:wrap;font-size:13px;color:#a5e4ff}
 .fx-readout strong{color:#fff}
+
+#facefx{position:absolute;z-index:1;inset:0;width:100%;height:100%;border:0;pointer-events:none;border-radius:12px}
+.mask-tools{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:10px;margin:12px auto;color:#f8d789}
+.mask-tools button{background:linear-gradient(135deg,#7f1d1d,#be3434);border:1px solid #e8b963;padding:10px 14px}
+#mask-status{font-size:13px;color:#cbd5e1}
 </style>
 </head>
 
 <body>
 
-<h2>NEXUS ELEMENTAL LAB</h2><p class="fx-help">Version 4.0 · cosmic effects & fist control</p>
+<h2>NEXUS ELEMENTAL LAB</h2><p class="fx-help">Version 5.0 · Iron mask & cosmic effects</p>
 
 <p id="status">Tap Start Camera</p>
 
@@ -114,9 +119,14 @@ button {
 <button type="button" id="clear-ink">Clear drawing</button>
 </div>
 <div class="fx-readout"><span>Mode: <strong id="fx-state">Waiting for hand</strong></span><span>Hand angle: <strong id="hand-angle">--</strong></span><span>Fire power: <strong id="fire-power">0%</strong></span><span>Renderer: <strong id="fx-render">Starting</strong></span></div>
+<div class="mask-tools">
+<button id="iron-mask" type="button" aria-pressed="false">🛡️ Iron mask: Off</button>
+<span id="mask-status" role="status">Optional face tracking</span>
+</div>
 <label class="fx-toggle"><input type="checkbox" id="show-landmarks" checked> Show hand landmarks</label>
 <div class="camera-stage">
 <canvas id="canvas" width="640" height="480"></canvas>
+<canvas id="facefx" width="640" height="480" aria-hidden="true"></canvas>
 <canvas id="effects" width="640" height="480" aria-hidden="true"></canvas>
 <canvas id="ink" width="640" height="480" aria-hidden="true"></canvas>
 </div>
@@ -510,6 +520,122 @@ const fx=(()=>{
   return {update,clear:stop,resume};
 })();
 
+
+/* Face-only overlay. Mirrored face geometry, independent lifecycle and CPU throttle. */
+function maskGeometry(lm,width,height){
+  if(!lm||lm.length<455||!width||!height)return null;
+  const p=i=>({x:(1-lm[i].x)*width,y:lm[i].y*height});
+  const mid=(a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
+  const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+  const eyes=[mid(p(33),p(133)),mid(p(362),p(263))].sort((a,b)=>a.x-b.x);
+  const [left,right]=eyes, forehead=p(10),chin=p(152), nose=p(1);
+  const eyeSpan=dist(left,right);if(eyeSpan<7)return null;
+  const angle=Math.atan2(right.y-left.y,right.x-left.x);
+  const ux=Math.cos(angle),uy=Math.sin(angle),vx=-uy,vy=ux;
+  const origin=mid(forehead,chin);
+  const project=a=>({x:(a.x-origin.x)*ux+(a.y-origin.y)*uy,y:(a.x-origin.x)*vx+(a.y-origin.y)*vy});
+  const top=project(forehead),bottom=project(chin);
+  const cheekA=project(p(234)),cheekB=project(p(454));
+  const h=(bottom.y-top.y)*1.16;
+  const w=Math.max(Math.abs(cheekA.x-cheekB.x)*1.16,eyeSpan*1.75);
+  if(![origin.x,origin.y,angle,w,h].every(Number.isFinite)||h<15||w<15)return null;
+  const e=project(mid(left,right)),n=project(nose);
+  return {x:origin.x,y:origin.y,angle,w,h,eyeY:e.y/h,eyeX:clamp(e.x/w,-.12,.12),
+    eyeHalf:clamp(eyeSpan/(2*w),.15,.32),yaw:clamp((n.x-e.x)/w,-.16,.16)};
+}
+const ironMask=(()=>{
+  const layer=$("facefx"),c=layer.getContext("2d"),button=$("iron-mask"),status=$("mask-status");
+  let enabled=false,model=null,loading=null,vision=null,files=null,pose=null,last=0,next=0,loadError=false;
+  const clear=()=>{c.clearRect(0,0,layer.width,layer.height);pose=null;last=0;next=0;};
+  function sync(){if(layer.width!==canvas.width||layer.height!==canvas.height){layer.width=canvas.width;layer.height=canvas.height;clear();}}
+  function configure(v,f){vision=v;files=f;if(enabled)load();}
+  async function load(){
+    if(model||loading||!enabled||!files||!vision)return;
+    loadError=false;status.textContent="Loading face AI…";
+    loading=(async()=>{
+      try{
+        model=await vision.FaceLandmarker.createFromOptions(files,{
+          baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",delegate:"CPU"},
+          runningMode:"VIDEO",numFaces:1,minFaceDetectionConfidence:.5,minFacePresenceConfidence:.5,minTrackingConfidence:.5,
+          outputFaceBlendshapes:false,outputFacialTransformationMatrixes:false
+        });
+        status.textContent=enabled?"Show your face":"Mask off";
+      }catch(e){loadError=true;status.textContent=enabled?"Face AI unavailable — toggle to retry":"Mask off";console.warn("Face model",e);}
+      finally{loading=null;}
+    })();
+    await loading;
+  }
+  function poly(points,fill,stroke,width=.008){
+    c.beginPath();points.forEach((p,i)=>i?c.lineTo(p[0],p[1]):c.moveTo(p[0],p[1]));c.closePath();
+    if(fill){c.fillStyle=fill;c.fill();}
+    if(stroke){c.strokeStyle=stroke;c.lineWidth=width;c.stroke();}
+  }
+  function gradient(x0,y0,x1,y1,stops){const g=c.createLinearGradient(x0,y0,x1,y1);stops.forEach(([t,color])=>g.addColorStop(t,color));return g;}
+  function draw(p){
+    sync();c.clearRect(0,0,layer.width,layer.height);if(!p||!enabled)return;
+    c.save();
+    try{
+      c.translate(p.x,p.y);c.rotate(p.angle);c.scale(p.w,p.h);c.lineJoin="round";
+      const red=gradient(-.55,-.55,.5,.5,[[0,"#f15b4a"],[.22,"#b82328"],[.57,"#6e111b"],[.82,"#ae2630"],[1,"#400b14"]]);
+      const gold=gradient(-.38,-.55,.38,.5,[[0,"#fef0a8"],[.2,"#d99a38"],[.43,"#f8d978"],[.7,"#a4651d"],[1,"#e4b958"]]);
+      const dark="#290e16", edge="#532919", highlight="#ffe4a0";
+      // Full angular helmet shell, cheek armour and jaw.
+      poly([[-.30,-.54],[-.48,-.39],[-.53,-.12],[-.49,.19],[-.37,.39],[-.23,.53],[.23,.53],[.37,.39],[.49,.19],[.53,-.12],[.48,-.39],[.30,-.54]],red,dark,.014);
+      poly([[-.48,-.31],[-.38,-.36],[-.31,.15],[-.23,.43],[-.36,.35],[-.46,.13]],"#74131c","#3f0b12");
+      poly([[.48,-.31],[.38,-.36],[.31,.15],[.23,.43],[.36,.35],[.46,.13]],"#8b1922","#3f0b12");
+      poly([[-.25,-.47],[-.10,-.49],[0,-.42],[.10,-.49],[.25,-.47],[.37,-.29],[.34,-.04],[.27,.10],[.33,.24],[.22,.43],[.12,.49],[-.12,.49],[-.22,.43],[-.33,.24],[-.27,.10],[-.34,-.04],[-.37,-.29]],gold,edge,.012);
+      // Nose bridge and angular cheek bevels.
+      const nx=p.yaw;
+      poly([[nx-.055,-.15],[nx+.055,-.15],[nx+.085,.08],[nx,.13],[nx-.085,.08]],"#b57b2b","#855421",.005);
+      poly([[-.32,.04],[-.21,.14],[-.12,.24],[-.19,.36],[-.30,.22]],"#cb8f32","#936125",.006);
+      poly([[.32,.04],[.21,.14],[.12,.24],[.19,.36],[.30,.22]],"#c08a31","#936125",.006);
+      // Eye slits are aligned to tracked eye centers instead of a fixed forehead angle.
+      const ey=clamp(p.eyeY,-.30,.02),ex=p.eyeX,half=p.eyeHalf;
+      for(const sign of [-1,1]){
+        const x=ex+sign*half,w=.103;
+        poly([[x-w-.022,ey-.047],[x+w+.022,ey-.055],[x+w+.015,ey+.048],[x-w-.012,ey+.036]],"#39191c","#754520",.009);
+        const slit=[[x-w,ey-.025],[x+w,ey-.032],[x+w*.88,ey+.016],[x-w*.88,ey+.013]];
+        c.shadowColor="#53dfff";c.shadowBlur=Math.max(3,p.w*.045);
+        poly(slit,"#d6faff");c.shadowBlur=0;
+        poly([[x-w*.82,ey-.014],[x+w*.85,ey-.019],[x+w*.75,ey+.003],[x-w*.75,ey+.004]],"#ffffff");
+      }
+      // Mechanical mouth seam, chin insert and bright rim accents.
+      poly([[-.14,.24],[-.09,.28],[.09,.28],[.14,.24],[.115,.31],[-.115,.31]],"#3c2420","#805423",.006);
+      poly([[-.13,.37],[-.095,.47],[.095,.47],[.13,.37],[.07,.395],[-.07,.395]],"#dba64a","#825222",.006);
+      c.lineCap="round";c.lineWidth=.006;c.strokeStyle=highlight;c.globalAlpha=.7;
+      c.beginPath();c.moveTo(-.33,-.30);c.lineTo(-.24,-.43);c.lineTo(-.11,-.45);c.moveTo(.33,-.30);c.lineTo(.24,-.43);c.lineTo(.11,-.45);c.stroke();
+      c.globalAlpha=1;
+    }finally{c.restore();}
+  }
+  function update(video,now){
+    if(!enabled||!model)return;
+    if(now<next)return;
+    const started=performance.now();
+    try{
+      sync();
+      const result=model.detectForVideo(video,now);
+      const raw=maskGeometry(result.faceLandmarks?.[0],layer.width,layer.height);
+      if(raw){
+        if(!pose)pose=raw;else{
+          const alpha=.65;for(const k of ["x","y","w","h","eyeY","eyeX","eyeHalf","yaw"])pose[k]+=(raw[k]-pose[k])*alpha;
+          const delta=Math.atan2(Math.sin(raw.angle-pose.angle),Math.cos(raw.angle-pose.angle));pose.angle+=delta*alpha;
+        }
+        draw(pose);last=now;status.textContent="Face locked";
+      }else{clear();status.textContent="Face not detected";}
+    }catch(e){clear();status.textContent="Face tracking unavailable — toggle to retry";loadError=true;console.warn("Face inference",e);enabled=false;button.setAttribute("aria-pressed","false");button.textContent="🛡️ Iron mask: Off";if(model){try{model.close();}catch{}model=null;}}
+    finally{next=now+Math.max(80,(performance.now()-started)*2.5);}
+  }
+  button.onclick=()=>{
+    enabled=!enabled;button.setAttribute("aria-pressed",String(enabled));button.textContent="🛡️ Iron mask: "+(enabled?"On":"Off");
+    if(!enabled){clear();status.textContent="Mask off";return;}
+    if(!files){status.textContent="Start camera to load face AI";return;}
+    if(model){status.textContent="Show your face";return;}
+    if(loadError)loadError=false;
+    load();
+  };
+  return {configure,update,clear};
+})();
+
 function distance(a, b) {
   return Math.hypot(
     (a.x - b.x) * canvas.width / canvas.height,
@@ -580,6 +706,7 @@ $("start").onclick = async () => {
       }
     );
 
+    ironMask.configure(vision,files);
     running = true;
     lastVideoTime = -1;
     lastInference = 0;
@@ -607,6 +734,7 @@ function track(now) {
 
     if (now - lastInference > 300) {
       ink.lift();
+      ironMask.clear();
       fx.update(null);
       brake();
       handX = null;
@@ -673,6 +801,7 @@ function track(now) {
     }
 
     ctx.restore();
+    ironMask.update(video,performance.now());
     // Drawing and pose diagnostics cannot disable the element renderer.
     try {
       const pose=handPose(landmarks,canvas.width,canvas.height,result.gestures?.[0]?.[0],result.worldLandmarks?.[0]);
@@ -763,6 +892,7 @@ function track(now) {
 
   } catch (error) {
     running = false;
+    ironMask.clear();
     fx.update(null);
     ink.lift();
     brake();
@@ -791,6 +921,7 @@ $("calibrate").onclick = () => {
 window.addEventListener("pagehide", () => {
   running = false;
   fx.clear();
+  ironMask.clear();
   ink.lift();
   brake();
   stream?.getTracks().forEach(t => t.stop());
